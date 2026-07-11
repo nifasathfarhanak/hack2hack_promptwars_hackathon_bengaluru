@@ -176,12 +176,35 @@ def check_rate_limit(client_ip: str) -> bool:
         return False
 
 
+_cache_lock = threading.Lock()
+_api_cache = {}
+CACHE_TTL = 900  # 15 minutes
+
+def _get_cache(key: str):
+    with _cache_lock:
+        if key in _api_cache:
+            entry = _api_cache[key]
+            if time.time() - entry["timestamp"] < CACHE_TTL:
+                return entry["data"]
+            else:
+                del _api_cache[key]
+    return None
+
+def _set_cache(key: str, data):
+    with _cache_lock:
+        _api_cache[key] = {"data": data, "timestamp": time.time()}
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # SECTION 3: WEATHER TELEMETRY — OPEN-METEO LIVE DATA
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def geocode_location(location: str) -> dict:
     """Resolve a location name to lat/lon coordinates via Open-Meteo Geocoding."""
+    cache_key = f"geo_{location.lower()}"
+    cached = _get_cache(cache_key)
+    if cached:
+        return cached
+
     try:
         params = urllib.parse.urlencode({
             "name": html.unescape(location),
@@ -202,6 +225,8 @@ def geocode_location(location: str) -> dict:
                     "country": r.get("country", ""),
                     "admin1": r.get("admin1", ""),
                 }
+                _set_cache(cache_key, result)
+                return result
     except Exception:
         pass
     return {}
@@ -209,6 +234,11 @@ def geocode_location(location: str) -> dict:
 
 def fetch_weather(lat: float, lon: float) -> dict:
     """Fetch live weather telemetry from Open-Meteo API."""
+    cache_key = f"wx_{lat}_{lon}"
+    cached = _get_cache(cache_key)
+    if cached:
+        return cached
+
     try:
         params = urllib.parse.urlencode({
             "latitude": lat,
@@ -229,7 +259,9 @@ def fetch_weather(lat: float, lon: float) -> dict:
         url = f"{OPEN_METEO_BASE}?{params}"
         req = urllib.request.Request(url, headers={"User-Agent": "MonsoonHub/1.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            data = json.loads(resp.read().decode("utf-8"))
+            _set_cache(cache_key, data)
+            return data
     except Exception:
         return {}
 
@@ -1959,7 +1991,8 @@ class TestServerConfig(unittest.TestCase):
 
 def run_server():
     """Start the HTTP server."""
-    server = http.server.HTTPServer((HOST, PORT), MonsoonHandler)
+    # Use ThreadingHTTPServer for concurrent request handling
+    server = http.server.ThreadingHTTPServer((HOST, PORT), MonsoonHandler)
     provider = get_ai_provider()
     provider_status = {
         "gemini": "✅ Gemini (Google)",
