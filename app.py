@@ -35,13 +35,31 @@ from datetime import datetime, timezone
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", 8080))
+
+# Multi-provider AI support: set ANY ONE of these keys
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+
 GEMINI_ENDPOINT = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
-    "gemini-2.5-flash:generateContent"
+    "gemini-2.0-flash:generateContent"
 )
+GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+
 OPEN_METEO_BASE = "https://api.open-meteo.com/v1/forecast"
 GEOCODE_BASE = "https://geocoding-api.open-meteo.com/v1/search"
+
+def get_ai_provider() -> str:
+    """Detect which AI provider is configured."""
+    if GEMINI_API_KEY:
+        return "gemini"
+    if GROQ_API_KEY:
+        return "groq"
+    if OPENROUTER_API_KEY:
+        return "openrouter"
+    return "none"
 
 # Rate limiting: simple in-memory token bucket
 _rate_lock = threading.Lock()
@@ -349,11 +367,27 @@ OUTPUT FORMAT — respond with ONLY this JSON structure, no markdown, no extra t
 
 
 def call_gemini(prompt: str) -> dict:
-    """Execute authenticated POST to Google Gemini Developer API."""
-    if not GEMINI_API_KEY:
-        return {"error": "GEMINI_API_KEY environment variable is not set. "
-                         "Please set it to your Google AI Studio API key."}
+    """Route to the appropriate AI provider based on configured keys."""
+    provider = get_ai_provider()
 
+    if provider == "none":
+        return {"error": "No AI API key configured. Set one of: "
+                         "GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY"}
+
+    if provider == "gemini":
+        return _call_gemini_api(prompt)
+    elif provider == "groq":
+        return _call_openai_compatible(prompt, GROQ_ENDPOINT, GROQ_API_KEY,
+                                       "llama-3.3-70b-versatile")
+    elif provider == "openrouter":
+        return _call_openai_compatible(prompt, OPENROUTER_ENDPOINT,
+                                       OPENROUTER_API_KEY,
+                                       "meta-llama/llama-3.3-70b-instruct:free")
+    return {"error": "Unknown AI provider."}
+
+
+def _call_gemini_api(prompt: str) -> dict:
+    """Execute authenticated POST to Google Gemini Developer API."""
     url = f"{GEMINI_ENDPOINT}?key={GEMINI_API_KEY}"
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
@@ -367,25 +401,20 @@ def call_gemini(prompt: str) -> dict:
     }).encode("utf-8")
 
     req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "MonsoonHub/1.0"
-        },
+        url, data=payload,
+        headers={"Content-Type": "application/json",
+                 "User-Agent": "MonsoonHub/1.0"},
         method="POST"
     )
 
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             result = json.loads(resp.read().decode("utf-8"))
-            # Extract the text content from Gemini response
             candidates = result.get("candidates", [])
             if candidates:
                 parts = candidates[0].get("content", {}).get("parts", [])
                 if parts:
                     text = parts[0].get("text", "")
-                    # Parse the JSON from Gemini's response
                     text = text.strip()
                     if text.startswith("```"):
                         text = re.sub(r'^```(?:json)?\s*', '', text)
@@ -396,9 +425,57 @@ def call_gemini(prompt: str) -> dict:
         body = e.read().decode("utf-8", errors="replace")
         return {"error": f"Gemini API HTTP {e.code}: {body[:500]}"}
     except json.JSONDecodeError:
-        return {"error": "Failed to parse Gemini response as JSON."}
+        return {"error": "Failed to parse AI response as JSON."}
     except Exception as e:
         return {"error": f"Gemini API request failed: {str(e)[:300]}"}
+
+
+def _call_openai_compatible(prompt: str, endpoint: str, api_key: str,
+                            model: str) -> dict:
+    """Call OpenAI-compatible APIs (Groq, OpenRouter) via urllib."""
+    payload = json.dumps({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "You are a monsoon disaster preparedness expert. "
+                                          "Always respond with valid JSON only, no markdown."},
+            {"role": "user", "content": prompt}
+        ],
+        "temperature": 0.7,
+        "max_tokens": 4096,
+        "response_format": {"type": "json_object"}
+    }).encode("utf-8")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "MonsoonHub/1.0",
+    }
+    if "openrouter" in endpoint:
+        headers["HTTP-Referer"] = "https://monsoon-hub.onrender.com"
+        headers["X-Title"] = "Monsoon Preparedness Hub"
+
+    req = urllib.request.Request(endpoint, data=payload, headers=headers,
+                                method="POST")
+
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+            choices = result.get("choices", [])
+            if choices:
+                text = choices[0].get("message", {}).get("content", "")
+                text = text.strip()
+                if text.startswith("```"):
+                    text = re.sub(r'^```(?:json)?\s*', '', text)
+                    text = re.sub(r'\s*```$', '', text)
+                return json.loads(text)
+            return {"error": "No valid response from AI API."}
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        return {"error": f"AI API HTTP {e.code}: {body[:500]}"}
+    except json.JSONDecodeError:
+        return {"error": "Failed to parse AI response as JSON."}
+    except Exception as e:
+        return {"error": f"AI API request failed: {str(e)[:300]}"}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1807,8 +1884,11 @@ class TestServerConfig(unittest.TestCase):
 
     def test_gemini_endpoint_format(self):
         self.assertIn("generativelanguage.googleapis.com", GEMINI_ENDPOINT)
-        self.assertIn("gemini-2.5-flash", GEMINI_ENDPOINT)
+        self.assertIn("gemini-2.0-flash", GEMINI_ENDPOINT)
         self.assertIn("generateContent", GEMINI_ENDPOINT)
+
+    def test_ai_provider_detection(self):
+        self.assertIn(get_ai_provider(), ["gemini", "groq", "openrouter", "none"])
 
     def test_valid_contexts_set(self):
         self.assertEqual(_VALID_CONTEXTS, {"before", "during", "after"})
@@ -1821,14 +1901,21 @@ class TestServerConfig(unittest.TestCase):
 def run_server():
     """Start the HTTP server."""
     server = http.server.HTTPServer((HOST, PORT), MonsoonHandler)
+    provider = get_ai_provider()
+    provider_status = {
+        "gemini": "✅ Gemini (Google)",
+        "groq": "✅ Groq (Llama 3.3 70B)",
+        "openrouter": "✅ OpenRouter (Free)",
+        "none": "❌ No key set!",
+    }.get(provider, "❌ Unknown")
     print(f"""
 ╔══════════════════════════════════════════════════════════════╗
 ║    🌧️  MONSOON PREPAREDNESS & CITIZEN ASSISTANCE HUB       ║
 ╠══════════════════════════════════════════════════════════════╣
-║  Server    : http://{HOST}:{PORT}                          {' ' * (4 - len(str(PORT)))}║
-║  Gemini AI : {'✅ Configured' if GEMINI_API_KEY else '❌ Set GEMINI_API_KEY env var'}                     {' ' * (0 if GEMINI_API_KEY else 3)}║
-║  Weather   : Open-Meteo Live Telemetry                     ║
-║  Security  : CSP + XSS + HSTS + Rate Limiting              ║
+║  Server    : http://{HOST}:{PORT}
+║  AI Engine : {provider_status}
+║  Weather   : Open-Meteo Live Telemetry
+║  Security  : CSP + XSS + HSTS + Rate Limiting
 ╚══════════════════════════════════════════════════════════════╝
 """)
     try:
