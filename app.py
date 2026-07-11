@@ -96,6 +96,7 @@ _LOCATION_REGEX = re.compile(r'^[A-Za-z\s\-,.\u0900-\u097F\u0980-\u09FF\u0C00-\u
 _FAMILY_SIZE_RANGE = (1, 50)
 _BUDGET_RANGE = (100, 10_000_000)
 _VALID_CONTEXTS = {"before", "during", "after"}
+_VALID_LANGUAGES = {"English", "Hindi", "Kannada", "Tamil", "Telugu", "Marathi", "Bengali", "Malayalam", "Gujarati"}
 
 
 def sanitize_input(value: str) -> str:
@@ -146,6 +147,15 @@ def validate_context(val: str) -> str:
     """Validate day context is one of the allowed values."""
     clean = sanitize_input(val).lower()
     return clean if clean in _VALID_CONTEXTS else ""
+
+def validate_language(val: str) -> str:
+    """Validate language is one of the supported ones."""
+    clean = sanitize_input(val)
+    # Check case-insensitively but return the correct case
+    for lang in _VALID_LANGUAGES:
+        if clean.lower() == lang.lower():
+            return lang
+    return "English"
 
 
 def check_rate_limit(client_ip: str) -> bool:
@@ -288,7 +298,7 @@ def format_weather_summary(weather_data: dict) -> str:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def build_gemini_prompt(location: str, family_size: int, context: str,
-                        budget: float, weather_summary: str, geo: dict) -> str:
+                        budget: float, weather_summary: str, geo: dict, language: str = "English") -> str:
     """Construct a detailed, structured prompt for Gemini to produce JSON output."""
     resolved_loc = geo.get("name", location)
     region = geo.get("admin1", "")
@@ -302,6 +312,7 @@ CONTEXT:
 - Storm Phase: {context.upper()} the storm
 - Emergency Budget: ₹{budget:,.0f} INR
 - Current Date: {datetime.now(timezone.utc).strftime('%Y-%m-%d')}
+- Language: {language}
 
 {weather_summary}
 
@@ -314,11 +325,13 @@ CRITICAL RULES:
 4. Scale quantities proportionally to family_size of {family_size}.
 5. Tailor all advice to the "{context}" storm phase specifically.
 6. Use the LIVE WEATHER DATA above to make advisories weather-aware.
+7. Generate ALL output text (except JSON keys) in the requested Language: {language}.
 
 OUTPUT FORMAT — respond with ONLY this JSON structure, no markdown, no extra text:
 {{
   "report_title": "Monsoon Preparedness Report for [Location]",
   "location_resolved": "{resolved_loc}",
+  "realtime_alert": "A short, urgent, real-time alert sentence based on current weather risk.",
   "weather_snapshot": {{
     "condition": "current condition string",
     "temperature_c": number,
@@ -362,7 +375,14 @@ OUTPUT FORMAT — respond with ONLY this JSON structure, no markdown, no extra t
       "description": "brief description"
     }}
   ],
-  "evacuation_tips": ["tip 1 relevant to {context} phase", "tip 2"]
+  "evacuation_tips": ["tip 1 relevant to {context} phase", "tip 2"],
+  "travel_advisories": [
+    {{
+      "route_type": "LOCAL|HIGHWAY|AIR|TRAIN",
+      "status": "SAFE|CAUTION|AVOID|CLOSED",
+      "guidance": "Specific travel advice based on current weather"
+    }}
+  ]
 }}"""
 
 
@@ -1168,6 +1188,21 @@ footer a:hover { text-decoration: underline; }
                  required aria-required="true" aria-describedby="bud-desc">
           <span id="bud-desc" class="sr-only">Your available emergency budget in Indian Rupees</span>
         </div>
+        <div class="form-group">
+          <label for="language">🌐 Preferred Language</label>
+          <select id="language" name="language" required aria-required="true" aria-describedby="lang-desc">
+            <option value="English" selected>English</option>
+            <option value="Hindi">हिंदी (Hindi)</option>
+            <option value="Kannada">ಕನ್ನಡ (Kannada)</option>
+            <option value="Tamil">தமிழ் (Tamil)</option>
+            <option value="Telugu">తెలుగు (Telugu)</option>
+            <option value="Marathi">मराठी (Marathi)</option>
+            <option value="Bengali">বাংলা (Bengali)</option>
+            <option value="Malayalam">മലയാളം (Malayalam)</option>
+            <option value="Gujarati">ગુજરાતી (Gujarati)</option>
+          </select>
+          <span id="lang-desc" class="sr-only">Select the language for your preparedness report</span>
+        </div>
         <button type="submit" class="submit-btn" id="submitBtn"
                 aria-label="Generate monsoon preparedness report">
           <span aria-hidden="true">⚡</span>
@@ -1246,8 +1281,9 @@ form.addEventListener('submit', async function(e) {
   const fam = document.getElementById('family_size').value.trim();
   const ctx = document.getElementById('context').value;
   const bud = document.getElementById('budget').value.trim();
+  const lang = document.getElementById('language').value;
 
-  if (!loc || !fam || !ctx || !bud) {
+  if (!loc || !fam || !ctx || !bud || !lang) {
     showError('Please fill in all fields before generating your report.');
     return;
   }
@@ -1262,7 +1298,7 @@ form.addEventListener('submit', async function(e) {
 
   try {
     const params = new URLSearchParams({
-      location: loc, family_size: fam, context: ctx, budget: bud
+      location: loc, family_size: fam, context: ctx, budget: bud, language: lang
     });
     const resp = await fetch('/api/generate', {
       method: 'POST',
@@ -1325,6 +1361,14 @@ function renderResults(data) {
   html += '<span class="risk-badge ' + riskClass + '" role="status" aria-label="Risk level: ' +
           esc(w.risk_level || 'Unknown') + '">' + esc(w.risk_level || '—') + ' RISK</span>';
   html += '</div>';
+
+  /* Real-time Alert Banner */
+  if (data.realtime_alert) {
+    html += '<div class="advisory advisory-CRITICAL" role="alert" style="margin-bottom: 2rem; font-size: 1.1rem;">';
+    html += '<span class="advisory-icon" aria-hidden="true">🚨</span>';
+    html += '<div class="advisory-content"><h4>LIVE WEATHER ALERT</h4>';
+    html += '<p><strong>' + esc(data.realtime_alert) + '</strong></p></div></div>';
+  }
 
   /* Family Checklist */
   if (data.family_checklist && data.family_checklist.length) {
@@ -1408,6 +1452,20 @@ function renderResults(data) {
       html += '<li>' + esc(tip) + '</li>';
     });
     html += '</ol></div>';
+  }
+
+  /* Travel Advisories */
+  if (data.travel_advisories && data.travel_advisories.length) {
+    html += '<div class="section-card" role="region" aria-label="Travel advisories">';
+    html += '<h3>🚗 Travel Advisories</h3>';
+    html += '<div class="contact-grid">';
+    data.travel_advisories.forEach(function(adv) {
+      const advClass = (adv.status === 'SAFE') ? 'budget-ok' : (adv.status === 'CLOSED' || adv.status === 'AVOID' ? 'budget-over' : 'priority-MEDIUM');
+      html += '<div class="contact-card" style="border-left: 4px solid var(--accent)"><h4>' + esc(adv.route_type) + '</h4>';
+      html += '<p class="phone ' + advClass + '">' + esc(adv.status) + '</p>';
+      html += '<p class="desc">' + esc(adv.guidance) + '</p></div>';
+    });
+    html += '</div></div>';
   }
 
   resultsDiv.innerHTML = html;
@@ -1541,6 +1599,7 @@ class MonsoonHandler(http.server.BaseHTTPRequestHandler):
         family_size = validate_family_size(params.get("family_size", [""])[0])
         context = validate_context(params.get("context", [""])[0])
         budget = validate_budget(params.get("budget", [""])[0])
+        language = validate_language(params.get("language", ["English"])[0])
 
         errors = []
         if not location:
@@ -1570,7 +1629,7 @@ class MonsoonHandler(http.server.BaseHTTPRequestHandler):
         # Step 3: Build and send prompt to Gemini
         prompt = build_gemini_prompt(
             html.unescape(location), family_size, context, budget,
-            weather_summary, geo
+            weather_summary, geo, language
         )
         result = call_gemini(prompt)
 
